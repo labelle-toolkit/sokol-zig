@@ -1,6 +1,6 @@
 [![build](https://github.com/floooh/sokol-zig/actions/workflows/main.yml/badge.svg)](https://github.com/floooh/sokol-zig/actions/workflows/main.yml)
 
-For Zig version 0.17.x (the Zig 0.16 state of this fork is the commit before the `zig-0.17.1` migration)
+For Zig version 0.17.x (the Zig 0.16 state of this fork is kept on the `zig-0.16` branch)
 
 In case of breaking changes in Zig, the bindings might fall behind. Please don't hesitate to
 ping me via a Github issue, or even better, provide a PR :)
