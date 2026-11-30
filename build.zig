@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Build = std.Build;
-const OptimizeMode = std.builtin.OptimizeMode;
+const Optimize = std.lang.Optimize;
 
 // re-export the shader compiler module for use by upstream projects
 pub const shdc = @import("shdc");
@@ -83,6 +83,10 @@ pub fn build(b: *Build) !void {
     const optimize = b.standardOptimizeOption(.{});
     const emsdk = b.dependency("emsdk", .{});
 
+    // add install-emsdk run step
+    const emsdk_install_step = emSdkInstallStep(b, emsdk, .{});
+    b.step("install-emsdk", "Install Emscripten SDK in zig-pkg").dependOn(emsdk_install_step);
+
     // a module for the actual bindings, and a static link library with the C code
     const mod_sokol = b.addModule("sokol", .{ .root_source_file = b.path("src/sokol/sokol.zig") });
     const lib_sokol = try buildLibSokol(b, .{
@@ -133,7 +137,7 @@ pub fn resolveSokolBackend(backend: SokolBackend, target: std.Target) SokolBacke
 // build the sokol C headers into a static library
 pub const LibSokolOptions = struct {
     target: Build.ResolvedTarget,
-    optimize: OptimizeMode,
+    optimize: ?Optimize,
     backend: SokolBackend = .auto,
     use_egl: bool = false,
     use_x11: bool = true,
@@ -183,24 +187,15 @@ pub fn buildLibSokol(b: *Build, options: LibSokolOptions) !*Build.Step.Compile {
             std.log.err("Please build with 'zig build -Dtarget=wasm32-emscripten", .{});
             return error.TargetWasm32EmscriptenExpected;
         }
-        const opt_emsdk_setup_step = try emSdkSetupStep(b, emsdk);
-
         // for WebGPU, need to run embuilder for `emdawnwebgpu` after emsdk setup and before C library build
         if (options.backend == .wgpu) {
             const embuilder_step = emBuilderStep(b, .{
                 .port_name = "emdawnwebgpu",
                 .emsdk = emsdk,
             });
-            if (opt_emsdk_setup_step) |emsdk_setup_step| {
-                embuilder_step.step.dependOn(&emsdk_setup_step.step);
-            }
             lib.step.dependOn(&embuilder_step.step);
             // need to add include path to find emdawnwebgpu <webgpu/webgpu.h> before Emscripten SDK webgpu.h
             mod.addSystemIncludePath(emSdkLazyPath(b, emsdk, &.{ "upstream", "emscripten", "cache", "ports", "emdawnwebgpu", "emdawnwebgpu_pkg", "webgpu", "include" }));
-        } else {
-            if (opt_emsdk_setup_step) |emsdk_setup_step| {
-                lib.step.dependOn(&emsdk_setup_step.step);
-            }
         }
 
         // add the Emscripten system include seach path
@@ -209,13 +204,13 @@ pub fn buildLibSokol(b: *Build, options: LibSokolOptions) !*Build.Step.Compile {
 
     // resolve .auto backend into specific backend by platform
     var cflags_buf: [64][]const u8 = undefined;
-    var cflags = std.ArrayListUnmanaged([]const u8).initBuffer(&cflags_buf);
+    var cflags = std.ArrayList([]const u8).initBuffer(&cflags_buf);
 
     try cflags.appendBounded("-DIMPL");
     if (options.with_tracing) {
         try cflags.appendBounded("-DSOKOL_TRACE_HOOKS");
     }
-    if (options.optimize != .Debug) {
+    if (options.optimize != .debug) {
         try cflags.appendBounded("-DNDEBUG");
     }
     switch (backend) {
@@ -261,6 +256,7 @@ pub fn buildLibSokol(b: *Build, options: LibSokolOptions) !*Build.Step.Compile {
             mod.linkSystemLibrary("GLESv3", .{});
             mod.linkSystemLibrary("EGL", .{});
             mod.linkSystemLibrary("android", .{});
+            mod.linkSystemLibrary("aaudio", .{});
             mod.linkSystemLibrary("log", .{});
         }
     } else if (isPlatform(mod_target, .linux)) {
@@ -272,6 +268,8 @@ pub fn buildLibSokol(b: *Build, options: LibSokolOptions) !*Build.Step.Compile {
             mod.linkSystemLibrary("asound", .{});
             if (.vulkan == backend) {
                 mod.linkSystemLibrary("vulkan", .{});
+            } else if (.gles3 == backend) {
+                mod.linkSystemLibrary("GLESv2", .{});
             } else {
                 mod.linkSystemLibrary("GL", .{});
             }
@@ -358,7 +356,7 @@ pub fn buildLibSokol(b: *Build, options: LibSokolOptions) !*Build.Step.Compile {
 // NOTE: ideally this would go into a separate emsdk-zig package
 pub const EmLinkOptions = struct {
     target: Build.ResolvedTarget,
-    optimize: OptimizeMode,
+    optimize: ?Optimize,
     lib_main: *Build.Step.Compile, // the actual Zig code must be compiled to a static link library
     emsdk: *Build.Dependency,
     release_use_closure: bool = true,
@@ -368,17 +366,19 @@ pub const EmLinkOptions = struct {
     use_emmalloc: bool = false,
     use_filesystem: bool = true,
     shell_file_path: ?Build.LazyPath,
-    extra_args: []const []const u8 = &.{},
+    js_libraries: []const Build.LazyPath = &.{}, // input files via '--js-library [file]'
+    pre_js: []const Build.LazyPath = &.{}, // input files via '--pre-js [file]''
+    extra_args: []const []const u8 = &.{}, // general extra cmdline arguments
 };
 pub fn emLinkStep(b: *Build, options: EmLinkOptions) !*Build.Step.InstallDir {
-    const emcc_path = emTool(b, options.emsdk, "emcc").getPath(b);
-    const emcc = b.addSystemCommand(&.{emcc_path});
+    const emcc_path = emTool(b, options.emsdk, "emcc");
+    const emcc = b.addRunFile(emcc_path);
     emcc.setName("emcc"); // hide emcc path
-    if (options.optimize == .Debug) {
-        emcc.addArgs(&.{ "-Og", "-sSAFE_HEAP=1", "-sSTACK_OVERFLOW_CHECK=1" });
+    if (options.optimize == .debug) {
+        emcc.addArgs(&.{ "-g", "-Og", "-sSAFE_HEAP=1", "-sSTACK_OVERFLOW_CHECK=1" });
     } else {
         emcc.addArg("-sASSERTIONS=0");
-        if (options.optimize == .ReleaseSmall) {
+        if (options.optimize == .small) {
             emcc.addArg("-Oz");
         } else {
             emcc.addArg("-O3");
@@ -403,21 +403,29 @@ pub fn emLinkStep(b: *Build, options: EmLinkOptions) !*Build.Step.InstallDir {
         emcc.addArg("-sMALLOC='emmalloc'");
     }
     if (options.shell_file_path) |shell_file_path| {
-        emcc.addPrefixedFileArg("--shell-file=", shell_file_path);
+        emcc.addFileArg2(shell_file_path, .{ .prefix = "--shell-file=" });
+    }
+    for (options.js_libraries) |js_library| {
+        emcc.addArg("--js-library");
+        emcc.addFileArg(js_library);
+    }
+    for (options.pre_js) |pre_js| {
+        emcc.addArg("--pre-js");
+        emcc.addFileArg(pre_js);
     }
     for (options.extra_args) |arg| {
         emcc.addArg(arg);
     }
 
     // add the main lib, and then scan for library dependencies and add those too
-    emcc.addArtifactArg(options.lib_main);
+    emcc.addArtifactArg2(options.lib_main, .{});
     for (options.lib_main.getCompileDependencies(false)) |item| {
         if (item.kind == .lib) {
-            emcc.addArtifactArg(item);
+            emcc.addArtifactArg2(item, .{});
         }
     }
     emcc.addArg("-o");
-    const out_file = emcc.addOutputFileArg(b.fmt("{s}.html", .{options.lib_main.name}));
+    const out_file = emcc.addOutputFileArg2(b.fmt("{s}.html", .{options.lib_main.name}), .{});
 
     // the emcc linker creates 3 output files (.html, .wasm and .js)
     const install = b.addInstallDirectory(.{
@@ -436,8 +444,9 @@ pub const EmRunOptions = struct {
     emsdk: *Build.Dependency,
 };
 pub fn emRunStep(b: *Build, options: EmRunOptions) *Build.Step.Run {
-    const emrun_path = emTool(b, options.emsdk, "emrun").getPath(b);
-    const emrun = b.addSystemCommand(&.{ emrun_path, b.fmt("{s}/web/{s}.html", .{ b.install_path, options.name }) });
+    const emrun_path = emTool(b, options.emsdk, "emrun");
+    const emrun = b.addRunFile(emrun_path);
+    emrun.addFileArg(b.path(b.fmt("zig-out/web/{s}.html", .{options.name})));
     return emrun;
 }
 
@@ -450,8 +459,8 @@ pub const EmBuilderOptions = struct {
     emsdk: *Build.Dependency,
 };
 pub fn emBuilderStep(b: *Build, options: EmBuilderOptions) *Build.Step.Run {
-    const embuilder_path = emTool(b, options.emsdk, "embuilder").getPath(b);
-    const embuilder = b.addSystemCommand(&.{embuilder_path});
+    const embuilder_path = emTool(b, options.emsdk, "embuilder");
+    const embuilder = b.addRunFile(embuilder_path);
     if (options.lto) {
         embuilder.addArg("--lto");
     }
@@ -472,47 +481,34 @@ fn emSdkLazyPath(b: *Build, emsdk: *Build.Dependency, sub_paths: []const []const
 
 // helper function to get Emscripten SDK tool path
 pub fn emTool(b: *Build, emsdk: *Build.Dependency, tool: []const u8) Build.LazyPath {
-    return emSdkLazyPath(b, emsdk, &.{ "upstream", "emscripten", tool });
+    const toolFilename = if (builtin.target.os.tag == .windows) b.fmt("{s}.exe", .{tool}) else tool;
+    return emSdkLazyPath(b, emsdk, &.{ "upstream", "emscripten", toolFilename });
 }
 
 fn createEmsdkStep(b: *Build, emsdk: *Build.Dependency) *Build.Step.Run {
-    if (builtin.os.tag == .windows) {
-        return b.addSystemCommand(&.{emSdkLazyPath(b, emsdk, &.{"emsdk.bat"}).getPath(b)});
+    if (builtin.target.os.tag == .windows) {
+        return b.addRunFile(emSdkLazyPath(b, emsdk, &.{"emsdk.bat"}));
     } else {
         const step = b.addSystemCommand(&.{"bash"});
-        step.addArg(emSdkLazyPath(b, emsdk, &.{"emsdk"}).getPath(b));
+        step.addFileArg(emSdkLazyPath(b, emsdk, &.{"emsdk"}));
         return step;
     }
 }
 
-fn fileExists(b: *Build, path: []const u8) !bool {
-    return !std.meta.isError(std.Io.Dir.cwd().access(b.graph.io, path, .{}));
-}
-
-// One-time setup of the Emscripten SDK (runs 'emsdk install + activate'). If the
-// SDK had to be setup, a run step will be returned which should be added
-// as dependency to the sokol library (since this needs the emsdk in place),
-// if the emsdk was already setup, null will be returned.
-// NOTE: ideally this would go into a separate emsdk-zig package
-// NOTE 2: the file exists check is a bit hacky, it would be cleaner
-// to build an on-the-fly helper tool which takes care of the SDK
-// setup and just does nothing if it already happened
-// NOTE 3: this code works just fine when the SDK version is updated in build.zig.zon
-// since this will be cloned into a new zig cache directory which doesn't have
-// an .emscripten file yet until the one-time setup.
-fn emSdkSetupStep(b: *Build, emsdk: *Build.Dependency) !?*Build.Step.Run {
-    const dot_emsc_path = emSdkLazyPath(b, emsdk, &.{".emscripten"}).getPath(b);
-    const dot_emsc_exists = try fileExists(b, dot_emsc_path);
-    if (!dot_emsc_exists) {
-        const emsdk_install = createEmsdkStep(b, emsdk);
-        emsdk_install.addArgs(&.{ "install", "latest" });
-        const emsdk_activate = createEmsdkStep(b, emsdk);
-        emsdk_activate.addArgs(&.{ "activate", "latest" });
-        emsdk_activate.step.dependOn(&emsdk_install.step);
-        return emsdk_activate;
-    } else {
-        return null;
-    }
+// helper function for creating a build step to install the Emscripten SDK
+// into zig-pkg, this is wired up to an `install-emsdk` step
+// (e.g. run `zig build install-emsdk)
+pub const EmSdkInstallOptions = struct {
+    version: []const u8 = "latest",
+};
+pub fn emSdkInstallStep(b: *Build, emsdk: *Build.Dependency, options: EmSdkInstallOptions) *Build.Step {
+    const version = options.version;
+    const emsdk_install = createEmsdkStep(b, emsdk);
+    emsdk_install.addArgs(&.{ "install", version });
+    const emsdk_activate = createEmsdkStep(b, emsdk);
+    emsdk_activate.addArgs(&.{ "activate", version });
+    emsdk_activate.step.dependOn(&emsdk_install.step);
+    return &emsdk_activate.step;
 }
 
 //=== EXAMPLES =========================================================================================================
@@ -524,7 +520,7 @@ const Example = struct {
 
 const ExampleOptions = struct {
     target: Build.ResolvedTarget,
-    optimize: OptimizeMode,
+    optimize: ?Optimize,
     backend: SokolBackend,
     mod_sokol: *Build.Module,
     emsdk: *Build.Dependency,
