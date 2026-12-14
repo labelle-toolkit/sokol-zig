@@ -210,7 +210,8 @@ pub fn buildLibSokol(b: *Build, options: LibSokolOptions) !*Build.Step.Compile {
     if (options.with_tracing) {
         try cflags.appendBounded("-DSOKOL_TRACE_HOOKS");
     }
-    if (options.optimize != .debug) {
+    // An unset mode compiles the module in Zig's default (debug) mode.
+    if ((options.optimize orelse .debug) != .debug) {
         try cflags.appendBounded("-DNDEBUG");
     }
     switch (backend) {
@@ -374,11 +375,12 @@ pub fn emLinkStep(b: *Build, options: EmLinkOptions) !*Build.Step.InstallDir {
     const emcc_path = emTool(b, options.emsdk, "emcc");
     const emcc = b.addRunFile(emcc_path);
     emcc.setName("emcc"); // hide emcc path
-    if (options.optimize == .debug) {
+    const optimize = options.optimize orelse .debug;
+    if (optimize == .debug) {
         emcc.addArgs(&.{ "-g", "-Og", "-sSAFE_HEAP=1", "-sSTACK_OVERFLOW_CHECK=1" });
     } else {
         emcc.addArg("-sASSERTIONS=0");
-        if (options.optimize == .small) {
+        if (optimize == .small) {
             emcc.addArg("-Oz");
         } else {
             emcc.addArg("-O3");
@@ -446,7 +448,8 @@ pub const EmRunOptions = struct {
 pub fn emRunStep(b: *Build, options: EmRunOptions) *Build.Step.Run {
     const emrun_path = emTool(b, options.emsdk, "emrun");
     const emrun = b.addRunFile(emrun_path);
-    emrun.addFileArg(b.path(b.fmt("zig-out/web/{s}.html", .{options.name})));
+    // emLinkStep installs into the configured prefix (`--prefix`), not always zig-out.
+    emrun.addFileArg(.{ .relative = .{ .base = .install_prefix, .sub_path = b.fmt("web/{s}.html", .{options.name}) } });
     return emrun;
 }
 
