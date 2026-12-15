@@ -75,8 +75,8 @@ export fn init() void {
                     c[0] = .{
                         .blend = .{
                             .enabled = true,
-                            .src_factor_rgb = @enumFromInt(src + 1),
-                            .dst_factor_rgb = @enumFromInt(dst + 1),
+                            .src_factor_rgb = @fromBackingInt(@intCast(src + 1)),
+                            .dst_factor_rgb = @fromBackingInt(@intCast(dst + 1)),
                             .src_factor_alpha = .ONE,
                             .dst_factor_alpha = .ZERO,
                         },
